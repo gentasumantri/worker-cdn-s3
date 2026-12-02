@@ -45,27 +45,55 @@ Any S3-compatible storage with SigV4 auth. Common ones:
 
 ### Manual
 
-```bash
-git clone git@github.com:gentasumantri/worker-cdn-s3.git
-cd worker-cdn-s3
-npm install
-# Set vars + secrets in CF dashboard (see Configuration), then:
-npm run deploy
+One codebase serves many apps. Each app keeps one env file per environment (dev, stg, prod) in its own repo, outside
+this Worker's folder:
+
+```
+infra/
+  cdn-dev.env
+  cdn-stg.env
+  worker-cdn-s3/
 ```
 
-Dashboard vars survive deploys because `wrangler.toml` sets `keep_vars = true`. Vars passed with `--var` or a `[vars]`
-block still override them for that deploy.
+`infra/cdn-stg.env`:
+
+```bash
+WORKER_NAME=app-cdn-stg
+STORAGE_HOSTNAME=<bucket>.s3.<region>.backblazeb2.com
+STORAGE_REGION=<region>
+PUBLIC_PATH_PREFIX=public
+PUBLIC_CACHE_TTL=86400
+```
+
+Deploy:
+
+```bash
+cd infra/worker-cdn-s3
+npm install
+set -a; . ../cdn-stg.env; set +a; npm run deploy
+```
+
+`cloudflare.config.ts` reads the Worker name and vars from the shell. `WORKER_NAME` defaults to `worker-cdn-s3`. Each
+deploy replaces all vars with the ones in the file: a var missing from the file is removed from the Worker, and vars set
+in the dashboard are wiped. Secrets survive deploys. The env file holds no secrets, so it can be committed.
+
+First deploy of a new Worker with `PUBLIC_PATH_PREFIX` set needs the secrets up front. Keep this file out of git and
+delete it after:
+
+```bash
+# .secrets.env
+STORAGE_ACCESS_KEY_ID=...
+STORAGE_SECRET_ACCESS_KEY=...
+```
+
+```bash
+set -a; . ../cdn-stg.env; set +a; npm run deploy -- --secrets-file .secrets.env
+```
 
 ### Auto via Workers Builds
 
-Connect the GitHub repo in **Worker > Settings > Build > Git integration**. To deploy under a custom name (e.g.
-`cdn-dev`), set the **Deploy command**:
-
-```bash
-npx wrangler deploy --name cdn-dev
-```
-
-Vars and secrets must be set in the dashboard before the first build.
+Connect the GitHub repo in **Worker > Settings > Build > Git integration**. Set the **Deploy command** to
+`npx cf deploy` and add `WORKER_NAME` plus the vars as build variables.
 
 ## Configuration
 
@@ -90,27 +118,31 @@ b2 bucket update <bucket> --bucket-info '{"Cache-Control":"public, max-age=86400
 
 ### 2. Variables and secrets
 
-Set in **Worker > Settings > Variables and Secrets**:
+Vars are passed as shell env at deploy (see Deployment). Secrets are set once with
+`cf workers secrets update <NAME> --worker <worker-name> --type secret_text` or in **Worker > Settings > Variables and
+Secrets**, and survive deploys.
 
-| Type     | Name                        | Value                                                          |
-| -------- | --------------------------- | -------------------------------------------------------------- |
-| Variable | `STORAGE_ACCESS_KEY_ID`     | access key ID from step 1                                      |
-| Variable | `STORAGE_REGION`            | region code (e.g. `us-west-004`, `us-east-1`)                  |
-| Variable | `STORAGE_HOSTNAME`          | virtual-hosted bucket hostname (see Supported providers table) |
-| Variable | `PUBLIC_PATH_PREFIX`        | optional, see How it works                                     |
-| Variable | `PUBLIC_CACHE_TTL`          | edge cache seconds (e.g. `86400`)                              |
-| Secret   | `STORAGE_SECRET_ACCESS_KEY` | secret access key from step 1                                  |
+| Type   | Name                        | Value                                                          |
+| ------ | --------------------------- | -------------------------------------------------------------- |
+| Var    | `STORAGE_ACCESS_KEY_ID`     | access key ID from step 1 (or set as a secret)                 |
+| Var    | `STORAGE_REGION`            | region code (e.g. `us-west-004`, `us-east-1`)                  |
+| Var    | `STORAGE_HOSTNAME`          | virtual-hosted bucket hostname (see Supported providers table) |
+| Var    | `PUBLIC_PATH_PREFIX`        | optional, see How it works                                     |
+| Var    | `PUBLIC_CACHE_TTL`          | edge cache seconds (e.g. `86400`)                              |
+| Secret | `STORAGE_SECRET_ACCESS_KEY` | secret access key from step 1                                  |
 
 `STORAGE_ACCESS_KEY_ID`, `STORAGE_SECRET_ACCESS_KEY`, `STORAGE_REGION`, and `PUBLIC_CACHE_TTL` are only used when
-`PUBLIC_PATH_PREFIX` is set. For all-private mode only `STORAGE_HOSTNAME` matters.
+`PUBLIC_PATH_PREFIX` is set. For all-private mode only `STORAGE_HOSTNAME` matters. With `PUBLIC_PATH_PREFIX` set,
+`cf deploy` refuses to deploy until `STORAGE_SECRET_ACCESS_KEY` exists.
 
-Alternative for local dev or non-public deploys: uncomment the `[vars]` block in `wrangler.toml`. The secret always goes
-through `wrangler secret put` or the dashboard. Never in the toml.
+To keep a var out of the shell command, set it as a secret instead. Never set plain vars in the dashboard: the next
+deploy wipes them.
+
+For local dev, put vars and the secret in `.dev.vars` (gitignored).
 
 ### 3. Custom domain
 
-Add via **Worker > Settings > Domains & Routes > Add Custom Domain**. Routes set in the dashboard persist across deploys
-because the toml declares none, so do not pass `--domain` on deploy.
+Add via **Worker > Settings > Domains & Routes > Add Custom Domain**. `cloudflare.config.ts` declares no routes.
 
 ### 4. Zone cache settings (required)
 
@@ -129,8 +161,8 @@ Worker cannot prevent this; it is applied after the Worker responds. Check it on
   unique keys (e.g. random names) so replaced files never collide with the one-day edge copy.
 - **Uploads** never go through the Worker (`PUT` returns 405). Presign `PUT` against the bucket host and add a bucket
   CORS rule for the app origin.
-- **Logs**: with `invocation_logs = true` the Worker logs full request URLs, including signatures. Anyone who can read
-  the logs can reuse a link until it expires.
+- **Logs**: with `invocationLogs: true` (in `cloudflare.config.ts`) the Worker logs full request URLs, including
+  signatures. Anyone who can read the logs can reuse a link until it expires.
 
 ## Verification
 
@@ -149,8 +181,8 @@ curl -I "https://cdn.example.com/<key>?X-Amz-Signature=..."     # 200, cached un
 ## Operations
 
 ```bash
-npm run dev    # local Worker (reads vars from wrangler.toml [vars])
-npm run tail   # tail production logs
+npm run dev                                    # local Worker (reads .dev.vars)
+npx cf observability tail --worker <worker-name>   # tail production logs
 ```
 
 ## Development
